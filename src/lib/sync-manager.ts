@@ -1,21 +1,35 @@
-import { db, SyncQueue, Project, Raiyat, LandRecord, Payment } from './offline-db';
+import { localCache } from './local-cache';
+import { toast } from '@/hooks/use-toast';
+
+interface User {
+  id: string;
+  email: string;
+  name?: string;
+}
 
 class SyncManager {
   private syncInterval: NodeJS.Timeout | null = null;
   private isSyncing = false;
   private lastSyncTime: Date | null = null;
+  private currentUser: User | null = null;
 
   // Start sync process
   startSync() {
     if (this.syncInterval) return;
+    
+    // Get current user
+    const userStr = localStorage.getItem('user');
+    if (userStr) {
+      this.currentUser = JSON.parse(userStr);
+    }
     
     // Sync every 30 seconds
     this.syncInterval = setInterval(() => {
       this.performSync();
     }, 30000);
     
-    // Initial sync
-    this.performSync();
+    // Initial sync after a short delay
+    setTimeout(() => this.performSync(), 2000);
   }
 
   // Stop sync process
@@ -24,60 +38,21 @@ class SyncManager {
       clearInterval(this.syncInterval);
       this.syncInterval = null;
     }
-  }
-
-  // Add item to sync queue
-  async addToSyncQueue(type: 'create' | 'update' | 'delete', table: string, data: any) {
-    await db.syncQueue.add({
-      type,
-      table,
-      data,
-      timestamp: new Date().toISOString(),
-      retryCount: 0
-    });
-  }
-
-  // Mark local data as dirty (needs sync)
-  async markAsDirty(table: string, id: string) {
-    const tableMap: any = {
-      'projects': db.projects,
-      'raiyat': db.raiyat,
-      'landRecords': db.landRecords,
-      'payments': db.payments
-    };
-    
-    if (tableMap[table]) {
-      await tableMap[table].update(id, { isDirty: true });
-    }
+    this.currentUser = null;
   }
 
   // Perform sync
   private async performSync() {
-    if (this.isSyncing) return;
+    if (this.isSyncing || !this.currentUser) return;
     
     this.isSyncing = true;
     
     try {
-      // Get all pending sync items
-      const pendingItems = await db.syncQueue.where('retryCount').below(3).toArray();
-      
-      for (const item of pendingItems) {
-        try {
-          await this.syncItem(item);
-          await db.syncQueue.delete(item.id!);
-        } catch (error) {
-          // Update retry count and error
-          await db.syncQueue.update(item.id!, {
-            retryCount: (item.retryCount || 0) + 1,
-            lastError: error instanceof Error ? error.message : 'Unknown error'
-          });
-        }
-      }
-      
-      // Sync server data to local
+      // Sync from server to local
       await this.syncFromServer();
       
       this.lastSyncTime = new Date();
+      console.log('Sync completed successfully');
     } catch (error) {
       console.error('Sync failed:', error);
     } finally {
@@ -85,135 +60,62 @@ class SyncManager {
     }
   }
 
-  // Sync individual item
-  private async syncItem(item: SyncQueue) {
-    const { type, table, data } = item;
-    
-    let url = '';
-    let options: RequestInit = {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(data)
-    };
-
-    switch (table) {
-      case 'projects':
-        url = '/api/projects';
-        if (type === 'update') url += `/${data.id}`;
-        if (type === 'delete') {
-          url += `/${data.id}`;
-          options.method = 'DELETE';
-        }
-        break;
-      case 'raiyat':
-        url = `/api/projects/${data.projectId}/raiyat`;
-        if (type === 'update') url += `/${data.id}`;
-        if (type === 'delete') {
-          url += `/${data.id}`;
-          options.method = 'DELETE';
-        }
-        break;
-      case 'landRecords':
-        url = `/api/projects/${data.projectId}/records`;
-        if (type === 'update') url += `/${data.id}`;
-        if (type === 'delete') {
-          url += `/${data.id}`;
-          options.method = 'DELETE';
-        }
-        break;
-      case 'payments':
-        url = '/api/payments';
-        if (type === 'update') url += `/${data.id}`;
-        if (type === 'delete') {
-          url += `/${data.id}`;
-          options.method = 'DELETE';
-        }
-        break;
-    }
-
-    const response = await fetch(url, options);
-    if (!response.ok) {
-      throw new Error(`Sync failed: ${response.statusText}`);
-    }
-
-    // Mark local data as clean
-    if (type !== 'delete') {
-      await this.markAsClean(table, data.id);
-    }
-  }
-
-  // Mark local data as clean (synced)
-  private async markAsClean(table: string, id: string) {
-    const tableMap: any = {
-      'projects': db.projects,
-      'raiyat': db.raiyat,
-      'landRecords': db.landRecords,
-      'payments': db.payments
-    };
-    
-    if (tableMap[table]) {
-      await tableMap[table].update(id, { 
-        isDirty: false, 
-        lastSync: new Date().toISOString() 
-      });
-    }
-  }
-
   // Sync data from server to local
   private async syncFromServer() {
     try {
-      // Get current user from localStorage
-      const userStr = localStorage.getItem('user');
-      if (!userStr) return;
-      
-      const user = JSON.parse(userStr);
+      if (!this.currentUser) return;
       
       // Sync projects
-      const projectsResponse = await fetch(`/api/projects?userId=${user.id}`);
+      const projectsResponse = await fetch(`/api/projects?userId=${this.currentUser.id}`);
       if (projectsResponse.ok) {
         const projectsData = await projectsResponse.json();
-        await this.syncTable('projects', projectsData.projects || []);
+        
+        // Save projects to local cache
+        for (const project of projectsData) {
+          await localCache.saveProject(project);
+          
+          // Sync related data for each project
+          await this.syncProjectData(project.id);
+        }
       }
       
       // Sync payments
-      const paymentsResponse = await fetch(`/api/payments?userId=${user.id}`);
+      const paymentsResponse = await fetch(`/api/payments?userId=${this.currentUser.id}`);
       if (paymentsResponse.ok) {
         const paymentsData = await paymentsResponse.json();
-        await this.syncTable('payments', paymentsData.payments || []);
+        
+        // Save payments to local cache
+        for (const payment of paymentsData) {
+          await localCache.savePayment(payment);
+        }
       }
     } catch (error) {
       console.error('Server sync failed:', error);
     }
   }
 
-  // Sync individual table
-  private async syncTable(table: string, serverData: any[]) {
-    const tableMap: any = {
-      'projects': db.projects,
-      'raiyat': db.raiyat,
-      'landRecords': db.landRecords,
-      'payments': db.payments
-    };
-    
-    if (!tableMap[table]) return;
-    
-    for (const item of serverData) {
-      const existing = await tableMap[table].get(item.id);
-      if (!existing) {
-        // Add new item from server
-        await tableMap[table].add({
-          ...item,
-          isDirty: false,
-          lastSync: new Date().toISOString()
-        });
-      } else if (!existing.isDirty) {
-        // Update existing item only if not dirty
-        await tableMap[table].update(item.id, {
-          ...item,
-          isDirty: false,
-          lastSync: new Date().toISOString()
-        });
+  // Sync individual project data
+  private async syncProjectData(projectId: string) {
+    try {
+      // Sync raiyat
+      const raiyatResponse = await fetch(`/api/raiyat?projectId=${projectId}`);
+      if (raiyatResponse.ok) {
+        const raiyatData = await raiyatResponse.json();
+        for (const raiyat of raiyatData) {
+          await localCache.saveRaiyat(raiyat);
+        }
       }
+
+      // Sync land records
+      const recordsResponse = await fetch(`/api/land-records?projectId=${projectId}`);
+      if (recordsResponse.ok) {
+        const recordsData = await recordsResponse.json();
+        for (const record of recordsData) {
+          await localCache.saveLandRecord(record);
+        }
+      }
+    } catch (error) {
+      console.error('Project data sync failed:', error);
     }
   }
 
@@ -222,8 +124,13 @@ class SyncManager {
     return {
       isSyncing: this.isSyncing,
       lastSyncTime: this.lastSyncTime,
-      pendingItems: 0 // Could be calculated from syncQueue
+      hasUser: !!this.currentUser
     };
+  }
+
+  // Force sync now
+  async forceSync() {
+    await this.performSync();
   }
 }
 
